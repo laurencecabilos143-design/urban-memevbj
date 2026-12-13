@@ -1,0 +1,78 @@
+name: Build Alpine Reach
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Find and unpack the source ZIP
+        run: |
+          zip=$(find . -name 'Alpine-Reach-Source*.zip' | head -n 1)
+          test -n "$zip" || { echo "::error::Upload Alpine-Reach-Source.zip to the repository first."; exit 1; }
+          unzip -q "$zip" -d unpacked
+          dir=$(dirname "$(find unpacked -name settings.gradle | head -n 1)")
+          for f in settings.gradle build.gradle gradlew gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            test -f "$dir/$f" || { echo "::error::The ZIP is missing $f"; exit 1; }
+          done
+          echo "Building from $zip"
+          echo "PROJECT=$dir" >> "$GITHUB_ENV"
+
+      - name: Check terrain and tree maths
+        run: |
+          cd "$PROJECT"
+          javac -d /tmp/checks src/main/java/com/alpinereach/core/*.java tools/Validate.java tools/ArrayWorld.java
+          java -cp /tmp/checks Validate
+
+      - name: Build the mod
+        run: |
+          cd "$PROJECT"
+          chmod +x gradlew
+          ./gradlew build --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alpinereach-jar
+          path: ${{ env.PROJECT }}/build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Start a real server and generate an Alpine Reach world
+        run: |
+          cd "$PROJECT"
+          mkdir -p run
+          echo "eula=true" > run/eula.txt
+          printf 'level-type=alpinereach\\:alpine_reach\nlevel-seed=12345\nonline-mode=false\nmax-tick-time=-1\n' > run/server.properties
+          timeout 1500 ./gradlew runSmokeServer --stacktrace 2>&1 | tee smoke.log || true
+          grep -q "ALPINEREACH SMOKE PASS" smoke.log
+
+      - name: Check that another seed gives another world
+        run: |
+          cd "$PROJECT"
+          rm -rf run/world
+          sed -i 's/^level-seed=.*/level-seed=987654/' run/server.properties
+          timeout 1500 ./gradlew runSmokeServer 2>&1 | tee smoke2.log || true
+          a=$(grep -o 'terrainSeed=.*' smoke.log | head -n 1)
+          b=$(grep -o 'terrainSeed=.*' smoke2.log | head -n 1)
+          echo "seed 12345 : $a"
+          echo "seed 987654: $b"
+          test -n "$a" && test -n "$b" && test "$a" != "$b"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-test-log
+          path: |
+            ${{ env.PROJECT }}/smoke*.log
+            ${{ env.PROJECT }}/run/logs/
+            ${{ env.PROJECT }}/run/crash-reports/
+            
